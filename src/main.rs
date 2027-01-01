@@ -60,5 +60,20 @@ async fn main() -> Result<(), &'static str> {
     let listener = tokio::net::TcpListener::bind("0.0.0.0:8080")
         .await
         .map_err(|_| "cannot bind port 8080")?;
-    axum::serve(listener, app).await.map_err(|_| "server error")
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|_| "cannot register termination handler")?;
+    let shutdown = async move {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = terminate.recv() => {},
+            _ = tokio::signal::ctrl_c() => {},
+        }
+        #[cfg(not(unix))]
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await
+        .map_err(|_| "server error")
 }
