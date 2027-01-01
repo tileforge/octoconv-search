@@ -35,7 +35,8 @@ unset DATABASE_URL
 
 The tests exercise authenticated HTTP requests, visibility, version
 changes, duplicate detection, CAD ranking, concurrent claims and recovery
-from failed jobs.
+from failed jobs. On Unix they also start the service, probe its socket and
+check that restarts preserve active listeners and unrelated files.
 
 ## Ranking
 
@@ -74,17 +75,29 @@ Provision the extension in advance if the application role lacks permission.
 | Setting | Value |
 |---|---|
 | `SEARCH_TOKEN_FILE` | Path to a file containing a random bearer token shared with Core. |
+| `SEARCH_SOCKET` | Optional absolute Unix socket path. When set, Search serves HTTP only on this socket. |
 | `DATABASE_URL` | Optional PostgreSQL connection URL. Takes precedence over the settings below. |
 | `DB_HOST`, `DB_PORT` | Database host and port. The port defaults to 5432. |
 | `DB_USER`, `DB_NAME`, `DB_PASSWORD_FILE` | Database user, database name and path to a password file. |
 
-Mount secrets read-only and make them readable by UID 65534. Connect only
-Core, Search and the database over a private network. Search listens on
-HTTP port 8080. Keep this port and the database port unpublished. In Core,
-set `SEARCH_ENABLED=true`, `SEARCH_URL=http://search:8080`,
+Mount secrets read-only and make them readable by UID 65534. Keep the
+database port unpublished. In Core, set `SEARCH_ENABLED=true`,
 `SEARCH_VECTOR_BACKEND=pgvector` and `SEARCH_TOKEN_FILE`. Core can index
 digests with the CAD worker disabled. Enable the `cad-fingerprint` worker
 for geometry search.
+
+For Standalone, set `SEARCH_SOCKET=/run/search-api/search.sock` in Search
+and `SEARCH_URL=unix:///run/search-api/search.sock` in Core. Use a dedicated
+volume at `/run/search-api`, owned by UID 65534 with mode `0700`. Mount it
+read-write in Search and read-only in Core, both running as UID 65534.
+Search creates the socket with mode `0600` and refuses a directory writable
+by other users. On restart it replaces a stale socket only if the connection
+is refused. The health check uses the same socket.
+
+With `SEARCH_SOCKET` unset, Search listens on HTTP port 8080. Use
+`SEARCH_URL=http://127.0.0.1:8080` for a local Core in the same network
+namespace. For remote access, put an HTTPS reverse proxy in front of Search
+and set Core's `SEARCH_URL` to its HTTPS endpoint. Keep port 8080 private.
 
 `GET /healthz` checks database connectivity and returns 503 during a storage
 outage. The image runs this probe with `octoconv-search healthcheck`.

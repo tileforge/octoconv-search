@@ -1,11 +1,13 @@
-use std::{
-    env, fs,
-    io::{BufRead, BufReader, Write},
-    net::TcpStream,
-    time::Duration,
-};
+use std::{env, fs, io, path::PathBuf, time::Duration};
 
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    time::timeout,
+};
 
 fn secret(key: &str) -> Result<String, &'static str> {
     let path = env::var_os(key).ok_or("missing secret file path")?;
@@ -33,22 +35,74 @@ fn database() -> Result<PgConnectOptions, &'static str> {
         .password(&secret("DB_PASSWORD_FILE")?))
 }
 
-fn healthcheck() -> std::io::Result<()> {
-    let mut stream = TcpStream::connect("127.0.0.1:8080")?;
-    stream.set_read_timeout(Some(Duration::from_secs(4)))?;
-    stream.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
-    let mut status = String::new();
-    BufReader::new(stream).read_line(&mut status)?;
-    if !status.starts_with("HTTP/1.1 200 ") {
-        return Err(std::io::Error::other("unhealthy"));
+enum Transport {
+    Tcp,
+    #[cfg(unix)]
+    Unix(PathBuf),
+}
+
+impl Transport {
+    fn configured() -> Result<Self, &'static str> {
+        match env::var_os("SEARCH_SOCKET").map(PathBuf::from) {
+            None => Ok(Self::Tcp),
+            #[cfg(unix)]
+            Some(path) if path.is_absolute() && path.file_name().is_some() => Ok(Self::Unix(path)),
+            Some(_) => Err("SEARCH_SOCKET requires an absolute Unix socket path"),
+        }
+    }
+
+    async fn healthcheck(&self) -> io::Result<()> {
+        match self {
+            Self::Tcp => probe(TcpStream::connect("127.0.0.1:8080").await?).await,
+            #[cfg(unix)]
+            Self::Unix(path) => probe(UnixStream::connect(path).await?).await,
+        }
+    }
+}
+
+async fn probe(mut stream: impl AsyncRead + AsyncWrite + Unpin) -> io::Result<()> {
+    stream
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await?;
+    const OK: &[u8] = b"HTTP/1.1 200 ";
+    let mut status = [0; OK.len()];
+    stream.read_exact(&mut status).await?;
+    if status != OK {
+        return Err(io::Error::other("unhealthy"));
     }
     Ok(())
 }
 
+#[cfg(unix)]
+async fn bind_socket(path: &std::path::Path) -> io::Result<UnixListener> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+
+    // Serialize the stale check, unlink and bind across concurrent starts.
+    let directory = fs::File::open(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+    if directory.metadata()?.permissions().mode() & 0o022 != 0 {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    directory.try_lock()?;
+    if let Ok(metadata) = path.symlink_metadata()
+        && metadata.file_type().is_socket()
+        && let Err(err) = UnixStream::connect(path).await
+        && err.kind() == io::ErrorKind::ConnectionRefused
+    {
+        fs::remove_file(path)?;
+    }
+    let listener = UnixListener::bind(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), &'static str> {
+    let transport = Transport::configured()?;
     if env::args().nth(1).as_deref() == Some("healthcheck") {
-        return healthcheck().map_err(|_| "health check failed");
+        return timeout(Duration::from_secs(4), transport.healthcheck())
+            .await
+            .map_err(|_| "health check timed out")?
+            .map_err(|_| "health check failed");
     }
     let token = secret("SEARCH_TOKEN_FILE")?;
     let pool = PgPoolOptions::new()
@@ -57,9 +111,6 @@ async fn main() -> Result<(), &'static str> {
         .await
         .map_err(|_| "database connection failed")?;
     let app = octoconv_search::app(pool, &token).await?;
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:8080")
-        .await
-        .map_err(|_| "cannot bind port 8080")?;
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|_| "cannot register termination handler")?;
@@ -72,8 +123,24 @@ async fn main() -> Result<(), &'static str> {
         #[cfg(not(unix))]
         let _ = tokio::signal::ctrl_c().await;
     };
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
-        .await
-        .map_err(|_| "server error")
+    match transport {
+        Transport::Tcp => {
+            let listener = TcpListener::bind("0.0.0.0:8080")
+                .await
+                .map_err(|_| "cannot bind port 8080")?;
+            axum::serve(listener, app)
+                .with_graceful_shutdown(shutdown)
+                .await
+        }
+        #[cfg(unix)]
+        Transport::Unix(path) => {
+            let listener = bind_socket(&path)
+                .await
+                .map_err(|_| "cannot bind SEARCH_SOCKET")?;
+            axum::serve(listener, app)
+                .with_graceful_shutdown(shutdown)
+                .await
+        }
+    }
+    .map_err(|_| "server error")
 }
